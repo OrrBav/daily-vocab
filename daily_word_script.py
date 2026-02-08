@@ -10,6 +10,14 @@ import os
 # Setup
 app = FastAPI()
 
+# Words that are long but "boring" in a research context
+ACADEMIC_STOPWORDS = {
+    "proposed", "approach", "method", "results", "performance", "algorithm", 
+    "architecture", "network", "learning", "training", "using", "based", 
+    "paper", "model", "data", "problem", "tasks", "state-of-the-art", 
+    "experiments", "demonstrate", "specifically", "general", "however"
+}
+
 # We need to tell NLTK to download data if it's not there
 def download_nltk_data():
     try:
@@ -33,14 +41,18 @@ def get_rare_word(text):
     
     candidates = []
     for word in tokens:
-        word = word.lower()
-        if word not in stop_words and word.isalpha() and len(word) > 6:
-            candidates.append(word)
+        clean_word = word.lower()
+        if (clean_word not in stop_words and 
+                    clean_word not in ACADEMIC_STOPWORDS and 
+                    clean_word.isalpha() and 
+                    len(clean_word) > 6):
+                    candidates.append(clean_word)
             
-    if candidates:
-        return max(candidates, key=len)
-    else:
-        return None
+    # Return unique candidates sorted by length (longest first)
+    # We return a list now, so the main loop can try multiple words
+    unique_candidates = list(set(candidates))
+    return sorted(unique_candidates, key=len, reverse=True)[:5]
+
 
 def get_context_sentence(full_text, target_word):
     sentences = nltk.sent_tokenize(full_text)
@@ -65,21 +77,20 @@ def map_nltk_to_api(nltk_tag):
     if nltk_tag.startswith('R'): return 'adverb'
     return None
 
-def get_definition_wiki(word, preferred_pos=None):
+def fetch_wiktionary_def(word, preferred_pos=None):
+    """Base function to hit the API"""
     try:
-        user_email = os.getenv("CONTACT_EMAIL", "anonymous@example.com")
-
         url = f"https://en.wiktionary.org/api/rest_v1/page/definition/{word}"
-        headers = {"User-Agent": f"DailyVocabWidget/1.0 ({user_email})"}
+        # Use an env var for email in production, or a placeholder for now
+        headers = {"User-Agent": "DailyVocabWidget/1.0 (contact@example.com)"}
         response = requests.get(url, headers=headers)
         
         if response.status_code != 200:
             return None
-            
+        
         data = response.json()
-        if "en" not in data:
-            return None
-            
+        if "en" not in data: return None
+        
         meanings = data["en"]
         selected_def = None
         
@@ -92,20 +103,48 @@ def get_definition_wiki(word, preferred_pos=None):
         
         if not selected_def:
             selected_def = meanings[0]['definitions'][0]['definition']
-        
+            
+        # Clean HTML
         clean_def = re.sub('<[^<]+?>', '', selected_def)
         return clean_def
-
-    except Exception as e:
-        print(f"Wiktionary Error: {e}")
+    except:
         return None
+
+def get_smart_definition(word, pos_tag):
+    """
+    Wrapper that handles the 'Root Word' logic.
+    If def is 'Pertaining to X', fetch X.
+    """
+    # 1. Get initial definition
+    definition = fetch_wiktionary_def(word, pos_tag)
+    if not definition:
+        return None
+
+    # 2. Check for "Pertaining to X" or "relating to X"
+    # Regex looks for patterns like: "Of or pertaining to convolution"
+    match = re.search(r"(?:pertaining to|relating to|form of|plural of) ([a-zA-Z]+)", definition, re.IGNORECASE)
+    
+    if match:
+        root_word = match.group(1)
+        print(f"Detected root word: {root_word}") # Debug log
+        
+        # 3. Fetch root definition
+        root_def = fetch_wiktionary_def(root_word)
+        
+        if root_def:
+            # Combine them: "Of convolution (A mathematical operation...)"
+            return f"{definition} → {root_word.capitalize()}: {root_def}"
+            
+    return definition
+
 
 #  Main endpooint
 @app.get("/daily-word")
 def get_daily_word():
-    # Step 1: ArXiv
     try:
-        r = requests.get("http://export.arxiv.org/api/query?search_query=cat:cs.LG&start=0&max_results=1")
+        # Sort by Date to get FRESH papers
+        url = "http://export.arxiv.org/api/query?search_query=cat:cs.LG&sortBy=submittedDate&sortOrder=descending&start=0&max_results=1"
+        r = requests.get(url)
         root = ET.fromstring(r.text)
         atom_ns = "{http://www.w3.org/2005/Atom}" 
         entry = root.find(f'{atom_ns}entry')
@@ -115,31 +154,35 @@ def get_daily_word():
             
         title = entry.find(f'{atom_ns}title').text.replace('\n', ' ')
         summary = entry.find(f'{atom_ns}summary').text.replace('\n', ' ')
+        
     except Exception as e:
         return {"error": f"ArXiv fetch failed: {str(e)}"}
 
-    # Step 2: Processing
-    target_word = get_rare_word(summary)
-    if not target_word:
-        return {"error": "No rare word found"}
-
-    sentence = get_context_sentence(summary, target_word)
-    tag = get_pos_tag(sentence, target_word)
-    api_tag = map_nltk_to_api(tag)
+    #  Get list of candidates (filtered by academic stoplist)
+    candidate_words = get_rare_word(summary)
     
-    # Step 3: Definition
-    definition = get_definition_wiki(target_word, api_tag)
-    
-    if not definition:
-        return {"error": f"Could not find definition for {target_word}"}
+    if not candidate_words:
+        return {"error": "No interesting words found."}
 
-    # Return a Dictionary (JSON)
-    return {
-        "word": target_word,
-        "definition": definition,
-        "context": sentence,
-        "source": title
-    }
+    # Loop through candidates until we find one with a definition
+    for target_word in candidate_words:
+        sentence = get_context_sentence(summary, target_word)
+        tag = get_pos_tag(sentence, target_word)
+        api_tag = map_nltk_to_api(tag)
+        
+        # Smart Recursive Definition
+        definition = get_smart_definition(target_word, api_tag)
+        
+        if definition:
+            return {
+                "word": target_word,
+                "definition": definition,
+                "context": sentence,
+                "source": title
+            }
+
+    return {"error": "Could not find definitions for any candidates."}
+
 
 if __name__ == '__main__':
-    uvicorn.run(app, host="0.0.0.0", port=7999)
+    uvicorn.run(app, host="0.0.0.0", port=10000)
